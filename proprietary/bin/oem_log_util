@@ -1,0 +1,164 @@
+#!/vendor/bin/sh
+
+minilog_dir="/oempersist/minilog"
+
+function dprint() {
+   log -t "OemLogUtil" $@
+}
+
+function do_logcat() {
+    local logfile="$minilog_dir/boot/logcat"
+    rm $logfile
+    dprint "logcat log catcher start"
+    logcat -b all -v threadtime -v usec -v printable -D -f $logfile
+}
+
+function do_klog() {
+    dprint "kernel log catcher start"
+    dmesg -w > $minilog_dir/boot/dmesg
+}
+
+function rotate_logs() {
+    local logfile=$1
+    local count=$4
+    while ((count > 1)); do
+        local newfile=${logfile}-$((count--))
+        local oldfile=${logfile}-${count}
+        [ -f $oldfile ] && mv -f $oldfile $newfile
+    done
+    [ -f $logfile ] && mv -f $logfile ${logfile}-1
+}
+
+function copy_pstore_logs() {
+    local logdir="$minilog_dir/kernel_crash"
+    local tag="Boot time: $(get_time)\nBuild version: $(get_build_version)"
+    # copy last kmsg
+    local logfile="$logdir/console-ramoops-last"
+    for log in $(ls /sys/fs/pstore/console-ramoops*); do
+        dprint "copy last kernel log"
+        rotate_logs $logfile 4
+        cp $log $logfile
+        sed -i -e "1i$tag\n" $logfile
+        break;
+    done
+
+    # copy last logcat log
+    ls /sys/fs/pstore/pmsg-ramoops*
+    if [ $? == 0 ]; then
+        dprint "copy last logcat log"
+        logfile="$logdir/pmsg-ramoops-last"
+        rotate_logs $logfile 4
+        logcat -L -f $logfile
+        sed -i -e "1i$tag\n" $logfile
+    fi
+    # save oops logs
+    for log in $(ls /sys/fs/pstore/dmesg-ramoops*); do
+        dprint "save oops log"
+        mv -f $log $logdir
+        sed -i -e "1i$tag\n" $logdir/$(basename $log)
+    done
+}
+
+function get_time() {
+    date +%c
+}
+
+function get_build_version() {
+    getprop ro.build.version.incremental
+}
+
+function boot_reason_str() {
+    case $1 in
+        1) echo "Hard Reset" ;;
+        2) echo "SMPL (Sudden Momentary Power Loss)" ;;
+        3) echo "RTC (RTC Alarm Expiry)" ;;
+        4) echo "DC (DC Charger Insertion)" ;;
+        5) echo "USB (USB Charger Insertion)" ;;
+        6) echo "PON1 (Secondary PMIC)" ;;
+        7) echo "CBL (External Power Supply)" ;;
+        8) echo "KPD (Power Key Press)" ;;
+        *) echo "Unknown" ;;
+    esac
+}
+
+function check_boot_reason_file() {
+    [ -f $1 ] && (($(cat $1|egrep -c "^Boot count: [0-9]+$") == 1)) \
+        && (($(cat $1|egrep -c "^Latest [0-9]+ records:$") == 1)) \
+        && (($(cat $1|egrep -c "^Oops count: [0-9]+$") == 1)) \
+        || rm -f $1
+}
+
+function record_boot_reason() {
+    local logfile="$minilog_dir/powerup_reason/boot_reason"
+    local reason_line="%-35s\t%d\t%2d%%"
+    local record_line="%-35s\t%s\t%s"
+    local boot_reason=$(cat /proc/sys/kernel/boot_reason)
+    local reason_str=$(boot_reason_str $boot_reason)
+    local max_record_count=10
+    local boot_count=1
+    local reason_stats
+    local cur_record=$(printf "$record_line" "$reason_str" \
+                       "$(get_time)" "$(get_build_version)")
+    local latest_records="$cur_record\n"
+    local oops_count=0
+    local oops_records
+    check_boot_reason_file $logfile
+    dprint "boot reason: $boot_reason, $reason_str"
+    if [ -f $logfile ]; then
+        # update boot count
+        ((boot_count+=$(cat $logfile|grep "^Boot count: "|egrep -o "[0-9]+")))
+        # update boot reason statistics
+        local br=0
+        while ((br++ < 9)) ; do
+            local brs=$(boot_reason_str $br)
+            local brc=$(cat $logfile|grep -m 1 "$brs"|cut -f2)
+            [ $br == $boot_reason ] && ((brc++))
+            reason_stats+=$(printf "$reason_line" "$brs" $brc $((brc*100/boot_count)))
+            reason_stats+="\n"
+        done
+        # update latest 10 records
+        latest_records+=$(cat $logfile|grep -A$((max_record_count+2)) "^Latest $max_record_count records" \
+                         |grep -B$((max_record_count+1)) "^Oops count:" \
+                         |egrep -m $((max_record_count-1)) "Hard|SMPL|RTC|DC|USB|PON1|CBL|KPD|Unknown")
+
+        latest_records+="\n"
+        # update kernel oops record
+        oops_count=$(cat $logfile|grep "^Oops count: "|egrep -o "[0-9]+")
+        oops_records=$(cat $logfile|grep -A9 "^Oops count:"|grep -v "^Oops count:")
+    else
+        # init boot reason statistics
+        local br=0
+        while ((br++ < 9)) ; do
+           local brs=$(boot_reason_str $br)
+           local brc=0
+           [ $br == $boot_reason ] && ((brc++))
+           reason_stats+=$(printf "$reason_line" "$brs" $brc $((brc*100/boot_count)))
+           reason_stats+="\n"
+        done
+    fi
+    # check kernel oops
+    ls /sys/fs/pstore/dmesg-ramoops-*
+    if [ $? == 0 ]; then
+        ((oops_count++))
+        oops_records="$cur_record\n$oops_records"
+    fi
+    dprint "boot count: $boot_count, oops count: $oops_count"
+    local records="Boot count: $boot_count\n$reason_stats\n"
+    records+="Latest $max_record_count records:\n$latest_records\n"
+    records+="Oops count: $oops_count\n$oops_records"
+    echo -e "$records" > $logfile
+}
+
+#main
+case "$1" in
+  "klog")
+       do_klog
+       ;;
+  "logcat")
+       do_logcat
+       ;;
+  "minilog")
+       record_boot_reason
+       copy_pstore_logs
+       ;;
+esac
